@@ -13,6 +13,12 @@ import (
 
 var bucket = []byte("cache")
 
+// bbolt rejects empty keys. Prefix every key so the empty string is a valid,
+// unambiguous cache key, as it is in the .NET cache contract.
+func encodeKey(key string) []byte {
+	return append([]byte{0}, key...)
+}
+
 const readyProbeKey = "__readyz_probe"
 
 // Store is a bbolt-backed byte key/value store. It is safe for concurrent use.
@@ -49,8 +55,11 @@ func (s *Store) Get(key string) ([]byte, error) {
 		if b == nil {
 			return nil
 		}
-		if v := b.Get([]byte(key)); v != nil {
-			out = append([]byte(nil), v...)
+		if v := b.Get(encodeKey(key)); v != nil {
+			// A zero-length value is present: keep the result non-nil so callers
+			// can distinguish it from a missing key.
+			out = make([]byte, len(v))
+			copy(out, v)
 		}
 		return nil
 	})
@@ -63,7 +72,7 @@ func (s *Store) Get(key string) ([]byte, error) {
 // Put writes key, overwriting any previous value.
 func (s *Store) Put(key string, value []byte) error {
 	if err := s.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucket).Put([]byte(key), value)
+		return tx.Bucket(bucket).Put(encodeKey(key), value)
 	}); err != nil {
 		return fmt.Errorf("cache put %q: %w", key, err)
 	}
@@ -91,7 +100,7 @@ func (s *Store) CheckReady() error {
 		if b == nil {
 			return fmt.Errorf("cache bucket is missing")
 		}
-		key := []byte(readyProbeKey)
+		key := encodeKey(readyProbeKey)
 		if err := b.Put(key, []byte("ready")); err != nil {
 			return err
 		}

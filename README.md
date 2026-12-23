@@ -12,7 +12,7 @@
 ```powershell
 cd S:\local\repos\content-service\content-service
 .\scripts\build.ps1
-$env:DATA_DIR = 'S:\local\repos\content-service\data_test_out\content-service-webapi'
+$env:DATA_DIR = 'S:\local\repos\content-service\data_test_org\validator_out\content-service-webapi'
 $env:URL_SIGNATURE_KEY = 'content-service-webapi-test-key!'
 $env:ALLOWED_ORIGINS = 'http://127.0.0.1:5173'
 $env:MEDIA_SERVICE_URL = 'http://127.0.0.1:18200'
@@ -100,4 +100,4 @@ golangci-lint run ./...
 ```
 
 单元测试使用 `httptest` 模拟媒体服务与回源请求，不依赖外部进程。
-黑盒套件仍在 [tests_webapi/content](../tests_webapi/content/TEST_BRIEF.md)，启动方式与环境变量见该说明。
+黑盒套件位于 [ContentService.NET/tests_webapi/content](../ContentService.NET/tests_webapi/content/TEST_BRIEF.md)，启动方式与环境变量见该说明。

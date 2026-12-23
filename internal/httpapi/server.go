@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -265,6 +266,10 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 // ---- content ----------------------------------------------------------------
 
 func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead {
+		s.handleHeadContent(w, r)
+		return
+	}
 	sha := r.PathValue("sha")
 	if !isSha256(sha) {
 		invalidParam(w, r, "sha256")
@@ -294,9 +299,44 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = f.Close() }()
 
+	info, err := f.Stat()
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Cache-Control", immutableCache)
 	w.Header().Set("Content-Type", md.ContentType)
-	http.ServeContent(w, r, "", time.Time{}, f)
+	serveRangeableContent(w, r, f, info.Size(), etag)
+}
+
+// handleHeadContent is the separate HEAD endpoint from the .NET implementation:
+// it reports the whole representation and intentionally ignores Range.
+func (s *Server) handleHeadContent(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("sha")
+	if !isSha256(sha) {
+		invalidParam(w, r, "sha256")
+		return
+	}
+	if !s.verify(w, r) {
+		return
+	}
+	source := s.mediaSource(r)
+	md, err := s.svc.Probe(r.Context(), sha, source)
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	etag := quote(sha)
+	w.Header().Set("ETag", etag)
+	if ifNoneMatch(r, etag) {
+		w.Header().Set("Cache-Control", immutableCache)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Cache-Control", immutableCache)
+	w.Header().Set("Content-Type", md.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(md.SizeInBytes, 10))
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
@@ -315,8 +355,15 @@ func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = f.Close() }()
 
+	info, err := f.Stat()
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeContent(w, r, "", time.Time{}, f)
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
 }
 
 func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
@@ -380,7 +427,7 @@ func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", immutableCache)
 	w.Header().Set("Content-Type", "image/webp")
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+	serveRangeableContent(w, r, bytes.NewReader(data), int64(len(data)), etag)
 }
 
 func (s *Server) handleComputed(w http.ResponseWriter, r *http.Request) {

@@ -53,8 +53,9 @@ func (r *Repository) blobPath(sha string) string {
 // GetURI returns the local path of a blob. It does not check existence.
 func (r *Repository) GetURI(sha string) string { return r.blobPath(sha) }
 
-// Probe reports whether the blob exists. Its ContentType comes from the metadata
-// cache and is empty when no content type has been stored yet.
+// Probe reports whether the blob exists. Metadata is returned only when both
+// cache entries are present; a missing size entry also drops a cached content
+// type so the service refreshes the complete pair, as the .NET repository does.
 func (r *Repository) Probe(ctx context.Context, sha string) (Metadata, error) {
 	path := r.blobPath(sha)
 	info, err := os.Stat(path)
@@ -79,7 +80,10 @@ func (r *Repository) Probe(ctx context.Context, sha string) (Metadata, error) {
 			ContentType: string(ctValue),
 		}, nil
 	}
-	return Metadata{SizeInBytes: info.Size(), ContentType: string(ctValue)}, nil
+	// The .NET repository treats either missing half of the cached metadata as a
+	// miss and refreshes both halves through the media service. Leave the type
+	// empty here so Service.Probe does the same instead of trusting half a row.
+	return Metadata{SizeInBytes: info.Size()}, nil
 }
 
 // StoreMetadata persists the content type and byte size of an existing blob.

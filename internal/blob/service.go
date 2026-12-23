@@ -164,9 +164,10 @@ func mapRepoError(sha string, err error) error {
 	return err
 }
 
-// Probe checks existence and returns the blob's metadata. When the metadata
-// cache has no content type, the media service classifies the source by its
-// signed raw URL and stores the result.
+// Probe checks existence and returns the blob's metadata. Like the .NET
+// repository probe it refreshes both metadata cache entries on every call; a
+// missing content type is classified by the media service through the signed
+// raw URL and falls back to application/octet-stream.
 func (s *Service) Probe(ctx context.Context, sha string, source media.SourceFunc) (repo.Metadata, error) {
 	md, err := s.store.Probe(ctx, sha)
 	if err != nil {
@@ -174,6 +175,9 @@ func (s *Service) Probe(ctx context.Context, sha string, source media.SourceFunc
 	}
 	md, err = s.fillContentType(ctx, sha, md, source, "")
 	if err != nil {
+		return repo.Metadata{}, err
+	}
+	if err := s.store.StoreMetadata(sha, md); err != nil {
 		return repo.Metadata{}, err
 	}
 	return md, nil
@@ -191,9 +195,6 @@ func (s *Service) fillContentType(ctx context.Context, sha string, md repo.Metad
 		contentType = media.DefaultContentType
 	}
 	md.ContentType = contentType
-	if err := s.store.StoreMetadata(sha, md); err != nil {
-		return repo.Metadata{}, err
-	}
 	return md, nil
 }
 
@@ -232,6 +233,19 @@ func (s *Service) acquireCompute(ctx context.Context) error {
 
 func (s *Service) releaseCompute() { <-s.computeSem }
 
+// cacheIfAbsent mirrors the .NET cache usage: after computing, only fill the
+// key when nobody has stored a value for it yet.
+func (s *Service) cacheIfAbsent(key string, value []byte) error {
+	existing, err := s.cache.Get(key)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		return nil
+	}
+	return s.cache.Put(key, value)
+}
+
 func timeoutIfCanceled(err error) error {
 	if err == nil {
 		return nil
@@ -264,26 +278,19 @@ func (s *Service) GetThumbnail(ctx context.Context, sha string, spec ThumbnailSp
 	}
 
 	out, _, err := sharedDo(ctx, s.thumbSF, "thumbnail:"+sha+":"+spec.Raw, thumbnailWait, func(fctx context.Context) (thumbOutcome, error) {
-		if cached, err := s.cache.Get(key); err != nil {
-			return thumbOutcome{}, err
-		} else if cached != nil {
-			data, err := cachedThumbnail(sha, cached)
-			return thumbOutcome{data: data}, err
-		}
-
 		bctx, cancel := context.WithTimeout(fctx, thumbnailBudget)
 		defer cancel()
 		data, err := s.generateThumbnail(bctx, sha, spec, source)
 		if err != nil {
 			var be *Error
 			if errors.As(err, &be) && be.Code == codeUnableToGenerateThumbnail {
-				if putErr := s.cache.Put(key, failedThumbnailMark); putErr != nil {
+				if putErr := s.cacheIfAbsent(key, failedThumbnailMark); putErr != nil {
 					return thumbOutcome{}, putErr
 				}
 			}
 			return thumbOutcome{}, err
 		}
-		if putErr := s.cache.Put(key, data); putErr != nil {
+		if putErr := s.cacheIfAbsent(key, data); putErr != nil {
 			return thumbOutcome{}, putErr
 		}
 		return thumbOutcome{data: data}, nil
@@ -342,26 +349,19 @@ func (s *Service) GetComputedProperty(ctx context.Context, sha, property string,
 	}
 
 	out, _, err := sharedDo(ctx, s.computeSF, "computed:"+sha+":"+property, computedWait, func(fctx context.Context) (computedOutcome, error) {
-		if cached, err := s.cache.Get(key); err != nil {
-			return computedOutcome{}, err
-		} else if cached != nil {
-			value, err := cachedComputed(sha, property, cached)
-			return computedOutcome{value: value}, err
-		}
-
 		bctx, cancel := context.WithTimeout(fctx, computedBudget)
 		defer cancel()
 		raw, err := s.computeProperty(bctx, sha, property, source)
 		if err != nil {
 			var be *Error
 			if errors.As(err, &be) && be.Code == codeIncompatibleComputedProperty {
-				if putErr := s.cache.Put(key, incompatibleComputedMark); putErr != nil {
+				if putErr := s.cacheIfAbsent(key, incompatibleComputedMark); putErr != nil {
 					return computedOutcome{}, putErr
 				}
 			}
 			return computedOutcome{}, err
 		}
-		if putErr := s.cache.Put(key, raw); putErr != nil {
+		if putErr := s.cacheIfAbsent(key, raw); putErr != nil {
 			return computedOutcome{}, putErr
 		}
 		return computedOutcome{value: hex.EncodeToString(raw)}, nil
@@ -441,6 +441,9 @@ func (s *Service) Upload(ctx context.Context, sha, fileName string, body io.Read
 		if err != nil {
 			return UploadResult{}, err
 		}
+		if err := s.store.StoreMetadata(sha, md); err != nil {
+			return UploadResult{}, err
+		}
 		return UploadResult{SizeInBytes: md.SizeInBytes, ContentType: md.ContentType}, nil
 	}
 	if !errors.Is(err, repo.ErrNotFound) {
@@ -452,6 +455,9 @@ func (s *Service) Upload(ctx context.Context, sha, fileName string, body io.Read
 		if err == nil {
 			md, err = s.fillContentType(fctx, sha, md, source, "")
 			if err != nil {
+				return uploadOutcome{}, err
+			}
+			if err := s.store.StoreMetadata(sha, md); err != nil {
 				return uploadOutcome{}, err
 			}
 			return uploadOutcome{md: md}, nil
@@ -468,11 +474,19 @@ func (s *Service) Upload(ctx context.Context, sha, fileName string, body io.Read
 			}
 			return uploadOutcome{}, err
 		}
-		if md.ContentType == "" {
+		// PutAsync in the .NET implementation always sniffs a newly written blob
+		// with the uploaded fileName, even when stale metadata was cached before.
+		if created {
+			md.ContentType = ""
 			md, err = s.fillContentType(fctx, sha, md, source, fileName)
-			if err != nil {
-				return uploadOutcome{}, err
-			}
+		} else {
+			md, err = s.fillContentType(fctx, sha, md, source, "")
+		}
+		if err != nil {
+			return uploadOutcome{}, err
+		}
+		if err := s.store.StoreMetadata(sha, md); err != nil {
+			return uploadOutcome{}, err
 		}
 		return uploadOutcome{md: md, created: created}, nil
 	})
