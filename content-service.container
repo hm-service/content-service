@@ -1,0 +1,30 @@
+[Unit]
+Description=%p application
+After=network-online.target
+
+[Container]
+Image=ghcr.io/hm-service/%N:latest
+ContainerName=%N
+Network=podman
+PublishPort=18020:8080
+LogDriver=journald
+NoNewPrivileges=true
+ReadOnly=true
+DropCapability=ALL
+Memory=256M
+# ~/.env.content-service 提供 S3_*、MEDIA_SERVICE_URL 与 ALLOWED_ORIGINS 等变量
+# 本机 podman 网络未启用容器 DNS；MEDIA_SERVICE_URL 使用 http://host.containers.internal:18200
+EnvironmentFile=%h/.env.%N
+# /data/config.json 为启动前写入该卷的令牌配置
+Volume=%N-data:/data
+# 上传经系统临时目录暂存；使用磁盘卷而不是内存型 tmpfs
+Volume=%N-tmp:/tmp
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=900
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target
