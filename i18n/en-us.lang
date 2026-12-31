@@ -1,5 +1,6 @@
 {
     "http.status.400": "Bad Request",
+    "http.status.401": "Unauthorized",
     "http.status.403": "Forbidden",
     "http.status.404": "Not Found",
     "http.status.405": "Method Not Allowed",
@@ -8,16 +9,14 @@
     "http.status.500": "Internal Server Error",
     "http.status.503": "Service Unavailable",
     "error.request.param_invalid": "parameter {0} has an unacceptable value",
-    "error.request.invalid_signature": "expires and sign must carry a valid signature that has not expired",
     "error.request.body_too_large": "the request body exceeds the configured size limit",
     "error.request.method_not_allowed": "the request method is not allowed for this route",
     "error.request.route_not_found": "the requested route was not found",
     "error.service.not_ready": "the service is not ready",
+    "error.auth.unauthorized": "a valid bearer token is required",
+    "error.auth.forbidden": "the token does not allow this operation",
     "error.internal": "internal server error",
-    "error.timeout": "operation timed out",
     "error.blob.not_found": "file not found",
-    "error.blob.bad_file": "invalid file",
-    "error.blob.thumbnail_unavailable": "unable to generate file thumbnail",
-    "error.blob.unknown_property": "unknown property",
-    "error.blob.incompatible_property": "the requested property cannot be derived from this file"
+    "error.blob.bad_file": "file contents do not match the SHA-256 in the path",
+    "error.blob.thumbnail_unavailable": "unable to generate file thumbnail"
 }

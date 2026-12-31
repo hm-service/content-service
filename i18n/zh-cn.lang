@@ -1,5 +1,6 @@
 {
     "http.status.400": "错误请求",
+    "http.status.401": "未授权",
     "http.status.403": "禁止访问",
     "http.status.404": "未找到",
     "http.status.405": "方法不允许",
@@ -8,16 +9,14 @@
     "http.status.500": "服务器内部错误",
     "http.status.503": "服务暂不可用",
     "error.request.param_invalid": "参数 {0} 的值不合法",
-    "error.request.invalid_signature": "expires 与 sign 必须是未过期的有效签名",
     "error.request.body_too_large": "请求体超过配置的大小上限",
     "error.request.method_not_allowed": "该路由不允许此请求方法",
     "error.request.route_not_found": "请求的路由不存在",
     "error.service.not_ready": "服务尚未就绪",
+    "error.auth.unauthorized": "需要有效的 Bearer 令牌",
+    "error.auth.forbidden": "令牌无权访问该资源",
     "error.internal": "服务器内部错误",
-    "error.timeout": "操作超时",
     "error.blob.not_found": "文件不存在",
-    "error.blob.bad_file": "无效文件",
-    "error.blob.thumbnail_unavailable": "无法生成文件缩略图",
-    "error.blob.unknown_property": "未知属性",
-    "error.blob.incompatible_property": "无法从目标文件中获取指定属性"
+    "error.blob.bad_file": "文件内容与路径中的 SHA-256 不一致",
+    "error.blob.thumbnail_unavailable": "无法生成文件缩略图"
 }

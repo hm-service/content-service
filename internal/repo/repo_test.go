@@ -1,95 +1,43 @@
 package repo
 
 import (
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
-	"os"
-	"path/filepath"
+	"net/url"
 	"strings"
 	"testing"
 
-	"hiromuraki.dev/content-service/internal/cache"
+	"hiromuraki.dev/content-service/internal/config"
 )
 
-func newTestRepository(t *testing.T) *Repository {
-	t.Helper()
-	dir := t.TempDir()
-	store, err := cache.Open(filepath.Join(dir, "cache.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	return New(dir, store)
-}
+func TestPresignEndpoints(t *testing.T) {
+	r := New(config.S3{Endpoint: "https://download.example", InternalEndpoint: "http://storage:8333", Region: "us-east-1", Bucket: "blob", AccessKey: "common", SecretKey: "shared"})
+	const key = "album/320x180@80.webp"
 
-func TestPutProbeOpenAndIdempotence(t *testing.T) {
-	r := newTestRepository(t)
-	ctx := context.Background()
-	data := []byte("hello content repository")
-	sum := sha256.Sum256(data)
-	sha := hex.EncodeToString(sum[:])
-
-	md, created, err := r.Put(ctx, strings.NewReader(string(data)), sha)
-	if err != nil || !created {
-		t.Fatalf("Put = (%v, %v), want created=true, nil", md, err)
-	}
-	if md.SizeInBytes != int64(len(data)) || md.ContentType != "" {
-		t.Fatalf("Put metadata = %+v, want size and an unresolved content type", md)
-	}
-
-	md.ContentType = "text/plain"
-	if err := r.StoreMetadata(sha, md); err != nil {
-		t.Fatalf("StoreMetadata: %v", err)
-	}
-	probe, err := r.Probe(ctx, sha)
-	if err != nil || probe != md {
-		t.Fatalf("Probe = (%+v, %v), want %+v", probe, err, md)
-	}
-
-	f, err := r.OpenRead(ctx, sha)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-
-	_, created, err = r.Put(ctx, strings.NewReader("different bytes"), sha)
-	if err != nil || created {
-		t.Fatalf("second Put created=%v err=%v, want false, nil", created, err)
-	}
-
-	if err := os.Remove(r.GetURI(sha)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Probe(ctx, sha); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Probe after delete = %v, want ErrNotFound", err)
-	}
-}
-
-func TestPutHashMismatchLeavesNoTrace(t *testing.T) {
-	r := newTestRepository(t)
-	ctx := context.Background()
-	data := []byte("actual content")
-	actual := sha256.Sum256(data)
-	claimed := strings.Repeat("0", 64)
-
-	_, _, err := r.Put(ctx, strings.NewReader(string(data)), claimed)
-	var mismatch *HashMismatchError
-	if !errors.As(err, &mismatch) {
-		t.Fatalf("Put error = %v, want HashMismatchError", err)
-	}
-	if mismatch.Expected != claimed || mismatch.Actual != hex.EncodeToString(actual[:]) {
-		t.Fatalf("mismatch = %+v", mismatch)
-	}
-
-	if _, err := os.Stat(r.GetURI(claimed)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("mismatched blob exists: %v", err)
-	}
-	entries, err := os.ReadDir(filepath.Join(r.dataDir, "temp"))
-	if err == nil {
-		for _, e := range entries {
-			t.Errorf("temporary file left behind: %s", e.Name())
+	for _, public := range []bool{false, true} {
+		sign, origin := r.Source, "http://storage:8333"
+		if public {
+			sign, origin = r.Download, "https://download.example"
 		}
+		raw, err := sign(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		if u.Scheme+"://"+u.Host != origin || u.EscapedPath() != "/blob/album/320x180%4080.webp" ||
+			q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || q.Get("X-Amz-SignedHeaders") != "host" ||
+			q.Get("X-Amz-Expires") != "300" || len(q.Get("X-Amz-Signature")) != 64 ||
+			!strings.HasPrefix(q.Get("X-Amz-Credential"), "common/") || !strings.HasSuffix(q.Get("X-Amz-Credential"), "/us-east-1/s3/aws4_request") {
+			t.Fatal("unexpected presign parameters")
+		}
+	}
+}
+
+func TestMissingCredentialsFailPresign(t *testing.T) {
+	r := New(config.S3{Region: "us-east-1", Endpoint: "http://storage", InternalEndpoint: "http://storage", Bucket: "blob"})
+	if _, err := r.Download(t.Context(), "album/file"); err == nil {
+		t.Fatal("expected signing error")
 	}
 }

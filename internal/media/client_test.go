@@ -12,20 +12,19 @@ import (
 )
 
 func TestThumbnailSelectsEndpointAndSendsQuery(t *testing.T) {
-	const source Source = "http://content.test/abc/raw?sign=s&expires=1"
+	const source Source = "http://storage.test/blob/album/abc?X-Amz-Signature=example"
 	var paths []string
 	var queries []url.Values
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		queries = append(queries, r.URL.Query())
 		_, _ = io.WriteString(w, "webp")
-	}))
-	defer srv.Close()
-
-	client, err := NewClient(srv.URL)
+	})
+	client, err := NewClient("http://media.test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.http.Transport = stubTransport{handler}
 	got, err := client.Thumbnail(context.Background(), source, "IMAGE/PNG", 320, 180, 75)
 	if err != nil || string(got) != "webp" {
 		t.Fatalf("Thumbnail = (%q, %v), want webp", got, err)
@@ -68,14 +67,14 @@ func TestThumbnailMapsServiceResponses(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.status)
-			}))
-			defer srv.Close()
-			client, err := NewClient(srv.URL)
+			})
+			client, err := NewClient("http://media.test")
 			if err != nil {
 				t.Fatal(err)
 			}
+			client.http.Transport = stubTransport{handler}
 			_, err = client.Thumbnail(context.Background(), Source("http://content.test/raw"), "image/png", 1, 1, 50)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error = %v, want %v", err, tc.want)
@@ -83,46 +82,42 @@ func TestThumbnailMapsServiceResponses(t *testing.T) {
 		})
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	srv.Close()
-	client, err := NewClient(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, _ := NewClient("http://media.test")
+	client.http.Transport = stubTransport{}
 	if _, err := client.Thumbnail(context.Background(), Source("http://content.test/raw"), "image/png", 1, 1, 50); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("transport error = %v, want ErrUnavailable", err)
 	}
 }
 
-func TestSniffSendsSourceAndOptionalFileName(t *testing.T) {
-	const source Source = "http://content.test/abc/raw?sign=s&expires=1"
+func TestSniffSendsPrefixAndOptionalFileName(t *testing.T) {
+	prefix := []byte("abc")
 	var queries []url.Values
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil || string(data) != string(prefix) || r.Method != "POST" || r.Header.Get("Content-Type") != "application/octet-stream" || r.URL.Query().Has("src") {
+			t.Error("wrong sniff request")
+		}
 		if r.URL.Path != "/file/type" {
 			http.NotFound(w, r)
 			return
 		}
 		queries = append(queries, r.URL.Query())
 		_, _ = io.WriteString(w, `{"contentType":"image/jpeg"}`)
-	}))
-	defer srv.Close()
-	client, err := NewClient(srv.URL)
+	})
+	client, err := NewClient("http://media.test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.http.Transport = stubTransport{handler}
 
-	got, err := client.Sniff(context.Background(), source, "photo.jpg")
+	got, err := client.Sniff(context.Background(), prefix, "photo.jpg")
 	if err != nil || got != "image/jpeg" {
 		t.Fatalf("Sniff = (%q, %v), want image/jpeg", got, err)
 	}
 	if queries[0].Get("fileName") != "photo.jpg" {
 		t.Errorf("fileName = %q", queries[0].Get("fileName"))
 	}
-	if queries[0].Get("src") != base64.RawURLEncoding.EncodeToString([]byte(source)) {
-		t.Errorf("src = %q", queries[0].Get("src"))
-	}
-
-	if _, err := client.Sniff(context.Background(), source, "   "); err != nil {
+	if _, err := client.Sniff(context.Background(), prefix, "   "); err != nil {
 		t.Fatalf("Sniff without fileName: %v", err)
 	}
 	if queries[1].Has("fileName") {
@@ -143,75 +138,15 @@ func TestSniffRejectsMissingOrMalformedContentType(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.WriteString(w, tc.body)
-			}))
-			defer srv.Close()
-			client, err := NewClient(srv.URL)
+			})
+			client, err := NewClient("http://media.test")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := client.Sniff(context.Background(), "http://content.test/raw", ""); !errors.Is(err, ErrUnavailable) {
-				t.Fatalf("error = %v, want ErrUnavailable", err)
-			}
-		})
-	}
-}
-
-func TestImageHashesUseMatchingEndpointsAndField(t *testing.T) {
-	var paths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.URL.Path)
-		switch r.URL.Path {
-		case "/image/perceptual-hash":
-			_, _ = io.WriteString(w, `{"perceptualHash":"0123456789abcdef"}`)
-		case "/image/average-hash":
-			_, _ = io.WriteString(w, `{"averageHash":"fedcba9876543210"}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	client, err := NewClient(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	phash, err := client.PerceptualHash(context.Background(), "http://content.test/raw")
-	if err != nil || phash != "0123456789abcdef" {
-		t.Fatalf("PerceptualHash = (%q, %v)", phash, err)
-	}
-	ahash, err := client.AverageHash(context.Background(), "http://content.test/raw")
-	if err != nil || ahash != "fedcba9876543210" {
-		t.Fatalf("AverageHash = (%q, %v)", ahash, err)
-	}
-	if len(paths) != 2 || paths[0] != "/image/perceptual-hash" || paths[1] != "/image/average-hash" {
-		t.Fatalf("paths = %v", paths)
-	}
-}
-
-func TestImageHashRejectsMalformedValues(t *testing.T) {
-	cases := []struct {
-		name string
-		body string
-	}{
-		{"missing", `{}`},
-		{"wrong field", `{"averageHash":"0123456789abcdef"}`},
-		{"short", `{"perceptualHash":"0123456789abcde"}`},
-		{"uppercase", `{"perceptualHash":"0123456789ABCDEF"}`},
-		{"non-hex", `{"perceptualHash":"zzzzzzzzzzzzzzzz"}`},
-		{"invalid json", `not json`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, tc.body)
-			}))
-			defer srv.Close()
-			client, err := NewClient(srv.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := client.PerceptualHash(context.Background(), "http://content.test/raw"); !errors.Is(err, ErrUnavailable) {
+			client.http.Transport = stubTransport{handler}
+			if _, err := client.Sniff(context.Background(), []byte("abc"), ""); !errors.Is(err, ErrUnavailable) {
 				t.Fatalf("error = %v, want ErrUnavailable", err)
 			}
 		})
@@ -219,18 +154,18 @@ func TestImageHashRejectsMalformedValues(t *testing.T) {
 }
 
 func TestClientKeepsBaseURLPath(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/image/thumbnail" {
 			http.NotFound(w, r)
 			return
 		}
 		_, _ = io.WriteString(w, "webp")
-	}))
-	defer srv.Close()
-	client, err := NewClient(srv.URL + "/api")
+	})
+	client, err := NewClient("http://media.test" + "/api")
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.http.Transport = stubTransport{handler}
 	if _, err := client.Thumbnail(context.Background(), "http://content.test/raw", "image/png", 1, 1, 50); err != nil {
 		t.Fatalf("Thumbnail through base path: %v", err)
 	}
@@ -241,5 +176,32 @@ func TestNewClientRejectsNonAbsoluteHTTPURLs(t *testing.T) {
 		if _, err := NewClient(raw); err == nil {
 			t.Errorf("NewClient(%q) accepted invalid URL", raw)
 		}
+	}
+}
+
+type stubTransport struct{ http.Handler }
+
+func (t stubTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.Handler == nil {
+		return nil, errors.New("unavailable")
+	}
+	w := httptest.NewRecorder()
+	t.ServeHTTP(w, req)
+	return w.Result(), nil
+}
+
+func TestMediaRedirectRejected(t *testing.T) {
+	c, err := NewClient("http://media.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	c.http.Transport = stubTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Location", "http://other.test/")
+		w.WriteHeader(307)
+	})}
+	if _, err := c.Sniff(t.Context(), []byte("abc"), ""); !errors.Is(err, ErrUnavailable) || calls != 1 {
+		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }

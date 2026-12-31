@@ -2,11 +2,9 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -16,74 +14,36 @@ import (
 	"unicode"
 
 	"hiromuraki.dev/content-service/i18n"
+	"hiromuraki.dev/content-service/internal/auth"
 	"hiromuraki.dev/content-service/internal/blob"
 	"hiromuraki.dev/content-service/internal/config"
-	"hiromuraki.dev/content-service/internal/datadir"
 	"hiromuraki.dev/content-service/internal/media"
-	"hiromuraki.dev/content-service/internal/sign"
-)
-
-const (
-	immutableCache      = "private, max-age=31536000, immutable"
-	mediaSourceLifetime = 5 * time.Minute
+	"hiromuraki.dev/content-service/internal/namespace"
+	"hiromuraki.dev/content-service/internal/repo"
 )
 
 // Server is the HTTP front end.
 type Server struct {
 	cfg     config.Config
 	svc     *blob.Service
-	signer  *sign.Signer
+	tokens  *auth.Store
 	logger  *slog.Logger
-	mux     *http.ServeMux
 	allowed map[string]struct{}
 }
 
-// New returns a Server and registers all routes.
-func New(cfg config.Config, svc *blob.Service, signer *sign.Signer, logger *slog.Logger) *Server {
+// New returns a Server with immutable routing configuration.
+func New(cfg config.Config, svc *blob.Service, tokens *auth.Store, logger *slog.Logger) *Server {
 	s := &Server{
 		cfg:     cfg,
 		svc:     svc,
-		signer:  signer,
+		tokens:  tokens,
 		logger:  logger,
-		mux:     http.NewServeMux(),
 		allowed: make(map[string]struct{}, len(cfg.AllowedOrigins)),
 	}
 	for _, origin := range cfg.AllowedOrigins {
 		s.allowed[origin] = struct{}{}
 	}
-	s.routes()
 	return s
-}
-
-func (s *Server) routes() {
-	s.mux.HandleFunc("GET /livez", s.handleLive)
-	s.mux.HandleFunc("GET /readyz", s.handleReady)
-
-	s.mux.HandleFunc("GET /{sha}", s.handleContent)
-	s.mux.HandleFunc("PUT /{sha}", s.handleUpload)
-	s.mux.HandleFunc("/{sha}", s.methodNotAllowedFor("GET, HEAD, PUT"))
-	s.mux.HandleFunc("GET /{sha}/raw", s.handleRaw)
-	s.mux.HandleFunc("HEAD /{sha}/raw", s.methodNotAllowed)
-	s.mux.HandleFunc("/{sha}/raw", s.methodNotAllowed)
-	s.mux.HandleFunc("GET /{sha}/metadata", s.handleMetadata)
-	s.mux.HandleFunc("HEAD /{sha}/metadata", s.methodNotAllowed)
-	s.mux.HandleFunc("/{sha}/metadata", s.methodNotAllowed)
-	s.mux.HandleFunc("GET /{sha}/thumbnail/{spec}", s.handleThumbnail)
-	s.mux.HandleFunc("HEAD /{sha}/thumbnail/{spec}", s.methodNotAllowed)
-	s.mux.HandleFunc("/{sha}/thumbnail/{spec}", s.methodNotAllowed)
-	s.mux.HandleFunc("GET /{sha}/computed/{property}", s.handleComputed)
-	s.mux.HandleFunc("HEAD /{sha}/computed/{property}", s.methodNotAllowed)
-	s.mux.HandleFunc("/{sha}/computed/{property}", s.methodNotAllowed)
-}
-
-func (s *Server) methodNotAllowed(w http.ResponseWriter, r *http.Request) {
-	s.writeMethodNotAllowed(w, r, "GET")
-}
-
-func (s *Server) methodNotAllowedFor(allow string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		s.writeMethodNotAllowed(w, r, allow)
-	}
 }
 
 func (s *Server) writeMethodNotAllowed(w http.ResponseWriter, r *http.Request, allow string) {
@@ -93,7 +53,8 @@ func (s *Server) writeMethodNotAllowed(w http.ResponseWriter, r *http.Request, a
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status  int
+	tokenID string
 }
 
 func (r *statusRecorder) WriteHeader(status int) {
@@ -138,7 +99,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rw.Header().Add("Vary", "Origin")
 		if allowed {
 			rw.Header().Set("Access-Control-Allow-Origin", origin)
-			rw.Header().Set("Access-Control-Expose-Headers", "ETag, Content-Length, Accept-Ranges")
+			rw.Header().Set("Access-Control-Expose-Headers", "ETag, Content-Length, Location")
 		}
 	}
 
@@ -147,10 +108,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.serveMux(rw, r)
+	s.route(rw, r)
 }
 
 func setSecurityHeaders(h http.Header) {
+	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Frame-Options", "DENY")
@@ -165,6 +127,7 @@ func (s *Server) logRequest(w *statusRecorder, r *http.Request, start time.Time)
 		status = http.StatusOK
 	}
 	s.logger.Info("request",
+		"token_id", w.tokenID,
 		"client_ip", clientIP(r, s.cfg.TrustedProxies),
 		"method", r.Method,
 		"path", r.URL.Path,
@@ -178,7 +141,7 @@ func (s *Server) preflight(w http.ResponseWriter, origin string, allowed bool) {
 	if allowed {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, PUT")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-None-Match, Range")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-None-Match, Range")
 		w.Header().Set("Access-Control-Max-Age", "3600")
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -191,364 +154,155 @@ func (s *Server) recoverPanic(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type responseBuffer struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
+func bearerToken(header string) (string, bool) {
+	scheme, value, found := strings.Cut(header, " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	value = strings.Trim(value, " \t")
+	if value == "" || strings.ContainsFunc(value, unicode.IsSpace) {
+		return "", false
+	}
+	return value, true
 }
 
-func (b *responseBuffer) Header() http.Header { return b.header }
-func (b *responseBuffer) WriteHeader(status int) {
-	if b.status == 0 {
-		b.status = status
-	}
-}
-func (b *responseBuffer) Write(p []byte) (int, error) {
-	if b.status == 0 {
-		b.status = http.StatusOK
-	}
-	return b.body.Write(p)
+func writeUnauthorized(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeProblem(w, r, problem{
+		Type:       "/errors/unauthorized",
+		Status:     http.StatusUnauthorized,
+		messageKey: "error.auth.unauthorized",
+	})
 }
 
-// serveMux converts ServeMux-generated 404/405 responses into localized problem
-// details. Matched routes still go through ServeMux so path values are populated.
-func (s *Server) serveMux(w http.ResponseWriter, r *http.Request) {
-	handler, pattern := s.mux.Handler(r)
-	if pattern != "" {
-		s.mux.ServeHTTP(w, r)
+func writeForbidden(w http.ResponseWriter, r *http.Request) {
+	writeProblem(w, r, problem{
+		Type:       "/errors/forbidden",
+		Status:     http.StatusForbidden,
+		messageKey: "error.auth.forbidden",
+	})
+}
+
+func (s *Server) route(w *statusRecorder, r *http.Request) {
+	switch r.URL.Path {
+	case "/livez":
+		w.WriteHeader(200)
 		return
-	}
-
-	captured := &responseBuffer{header: make(http.Header)}
-	handler.ServeHTTP(captured, r)
-	switch captured.status {
-	case http.StatusNotFound:
-		writeProblem(w, r, problem{Type: "/errors/route-not-found", Status: http.StatusNotFound, messageKey: "error.request.route_not_found"})
-		return
-	case http.StatusMethodNotAllowed:
-		if allow := captured.header.Get("Allow"); allow != "" {
-			w.Header().Set("Allow", allow)
+	case "/readyz":
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := s.svc.Ready(ctx); err != nil {
+			writeProblem(w, r, problem{Status: 503, messageKey: "error.service.not_ready"})
+			return
 		}
-		writeProblem(w, r, problem{Type: "/errors/method-not-allowed", Status: http.StatusMethodNotAllowed, messageKey: "error.request.method_not_allowed"})
+		w.WriteHeader(200)
 		return
 	}
-
-	// Other ServeMux-generated responses (such as path-cleanup redirects) pass through.
-	for name, values := range captured.header {
-		w.Header()[name] = append([]string(nil), values...)
-	}
-	status := captured.status
-	if status == 0 {
-		status = http.StatusOK
-	}
-	w.WriteHeader(status)
-	_, _ = w.Write(captured.body.Bytes())
-}
-
-func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-}
-
-func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
-	if err := datadir.Check(s.cfg.DataDir); err != nil {
-		s.logger.Warn("readiness probe failed", "component", "data_dir", "error", err)
-		writeProblem(w, r, problem{Status: http.StatusServiceUnavailable, messageKey: "error.service.not_ready"})
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	thumbnail := len(parts) == 5 && parts[3] == "thumbnail"
+	if parts[0] != "n" || (len(parts) != 3 && !thumbnail) {
+		writeProblem(w, r, problem{Status: 404, messageKey: "error.request.route_not_found"})
 		return
 	}
-	if err := s.svc.CheckCache(); err != nil {
-		s.logger.Warn("readiness probe failed", "component", "cache", "error", err)
-		writeProblem(w, r, problem{Status: http.StatusServiceUnavailable, messageKey: "error.service.not_ready"})
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-}
-
-// ---- content ----------------------------------------------------------------
-
-func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodHead {
-		s.handleHeadContent(w, r)
-		return
-	}
-	sha := r.PathValue("sha")
-	if !isSha256(sha) {
-		invalidParam(w, r, "sha256")
-		return
-	}
-	if !s.verify(w, r) {
-		return
-	}
-	source := s.mediaSource(r)
-	md, err := s.svc.Probe(r.Context(), sha, source)
-	if err != nil {
-		s.writeServiceError(w, r, err)
-		return
-	}
-	etag := quote(sha)
-	w.Header().Set("ETag", etag)
-	if ifNoneMatch(r, etag) {
-		w.Header().Set("Cache-Control", immutableCache)
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
-	f, md, err := s.svc.OpenContent(r.Context(), sha, source)
-	if err != nil {
-		s.writeServiceError(w, r, err)
-		return
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Cache-Control", immutableCache)
-	w.Header().Set("Content-Type", md.ContentType)
-	serveRangeableContent(w, r, f, info.Size(), etag)
-}
-
-// handleHeadContent is the separate HEAD endpoint from the .NET implementation:
-// it reports the whole representation and intentionally ignores Range.
-func (s *Server) handleHeadContent(w http.ResponseWriter, r *http.Request) {
-	sha := r.PathValue("sha")
-	if !isSha256(sha) {
-		invalidParam(w, r, "sha256")
-		return
-	}
-	if !s.verify(w, r) {
-		return
-	}
-	source := s.mediaSource(r)
-	md, err := s.svc.Probe(r.Context(), sha, source)
-	if err != nil {
-		s.writeServiceError(w, r, err)
-		return
-	}
-	etag := quote(sha)
-	w.Header().Set("ETag", etag)
-	if ifNoneMatch(r, etag) {
-		w.Header().Set("Cache-Control", immutableCache)
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Header().Set("Cache-Control", immutableCache)
-	w.Header().Set("Content-Type", md.ContentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(md.SizeInBytes, 10))
-	w.WriteHeader(http.StatusOK)
-}
-
-func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
-	sha := r.PathValue("sha")
-	if !isSha256(sha) {
-		invalidParam(w, r, "sha256")
-		return
-	}
-	if !s.verify(w, r) {
-		return
-	}
-	f, err := s.svc.OpenRawContent(r.Context(), sha)
-	if err != nil {
-		s.writeServiceError(w, r, err)
-		return
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, f)
-}
-
-func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
-	sha := r.PathValue("sha")
-	if !isSha256(sha) {
-		invalidParam(w, r, "sha256")
-		return
-	}
-	if !s.verify(w, r) {
-		return
-	}
-	source := s.mediaSource(r)
-	md, err := s.svc.Probe(r.Context(), sha, source)
-	if err != nil {
-		s.writeServiceError(w, r, err)
-		return
-	}
-	etag := quote(sha)
-	w.Header().Set("ETag", etag)
-	if ifNoneMatch(r, etag) {
-		w.Header().Set("Cache-Control", immutableCache)
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Header().Set("Cache-Control", immutableCache)
-	writeJSON(w, http.StatusOK, metadataResponse{Sha256: sha, SizeInBytes: md.SizeInBytes, ContentType: md.ContentType})
-}
-
-func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
-	sha := r.PathValue("sha")
-	spec, ok := blob.ParseThumbnailSpec(r.PathValue("spec"))
-	if !isSha256(sha) {
-		invalidParam(w, r, "sha256")
-		return
-	}
+	ns, ok := namespace.Parse(parts[1])
 	if !ok {
-		invalidParam(w, r, "spec")
+		invalidParam(w, r, "namespace")
 		return
 	}
-	if !s.verify(w, r) {
-		return
-	}
-	source := s.mediaSource(r)
-	if _, err := s.svc.Probe(r.Context(), sha, source); err != nil {
-		s.writeServiceError(w, r, err)
-		return
-	}
-
-	etag := quote(sha + ":thumbnail:" + spec.Raw)
-	w.Header().Set("ETag", etag)
-	if ifNoneMatch(r, etag) {
-		w.Header().Set("Cache-Control", immutableCache)
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
-	data, err := s.svc.GetThumbnail(r.Context(), sha, spec, source)
-	if err != nil {
-		s.writeServiceError(w, r, err)
-		return
-	}
-	w.Header().Set("Cache-Control", immutableCache)
-	w.Header().Set("Content-Type", "image/webp")
-	serveRangeableContent(w, r, bytes.NewReader(data), int64(len(data)), etag)
-}
-
-func (s *Server) handleComputed(w http.ResponseWriter, r *http.Request) {
-	sha := r.PathValue("sha")
-	property := r.PathValue("property")
+	sha := parts[2]
 	if !isSha256(sha) {
 		invalidParam(w, r, "sha256")
 		return
 	}
-	if !validProperty(property) {
-		invalidParam(w, r, "property")
+	if thumbnail && r.Method != "GET" {
+		s.writeMethodNotAllowed(w, r, "GET")
 		return
 	}
-	if !s.verify(w, r) {
+	action := auth.ActionRead
+	switch r.Method {
+	case "PUT":
+		action = auth.ActionPut
+	case "GET", "HEAD":
+	default:
+		s.writeMethodNotAllowed(w, r, "GET, HEAD, PUT")
 		return
 	}
-	source := s.mediaSource(r)
-	if _, err := s.svc.Probe(r.Context(), sha, source); err != nil {
-		s.writeServiceError(w, r, err)
+	value, ok := bearerToken(r.Header.Get("Authorization"))
+	if !ok || len(r.Header.Values("Authorization")) != 1 {
+		writeUnauthorized(w, r)
 		return
 	}
-
-	etag := quote(sha + ":computed:" + property)
-	w.Header().Set("ETag", etag)
-	if ifNoneMatch(r, etag) {
-		w.Header().Set("Cache-Control", immutableCache)
-		w.WriteHeader(http.StatusNotModified)
+	token := s.tokens.Authenticate(value)
+	if token == nil {
+		writeUnauthorized(w, r)
 		return
 	}
-
-	value, err := s.svc.GetComputedProperty(r.Context(), sha, property, source)
-	if err != nil {
-		s.writeServiceError(w, r, err)
+	w.tokenID = token.ID
+	if !token.Allows(ns, action) {
+		writeForbidden(w, r)
 		return
 	}
-	w.Header().Set("Cache-Control", immutableCache)
-	writeJSON(w, http.StatusOK, computedResponse{Sha256: sha, Property: property, Value: value})
+	var spec *blob.ThumbnailSpec
+	if thumbnail {
+		parsed, valid := blob.ParseThumbnailSpec(parts[4])
+		if !valid {
+			invalidParam(w, r, "spec")
+			return
+		}
+		spec = &parsed
+	}
+	s.serveResource(w, r, ns, sha, spec)
 }
 
-func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	sha := r.PathValue("sha")
-	if !isSha256(sha) {
-		invalidParam(w, r, "sha256")
-		return
-	}
-
-	q := r.URL.Query()
-	fileName := ""
-	if values, present := q["fileName"]; present {
-		if len(values) == 0 || !validFileName(values[0]) {
+func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, ns namespace.Name, sha string, spec *blob.ThumbnailSpec) {
+	ctx := r.Context()
+	switch r.Method {
+	case "HEAD":
+		md, err := s.svc.Head(ctx, ns, sha)
+		if err != nil {
+			s.writeServiceError(w, r, err)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.FormatInt(md.Size, 10))
+		w.Header().Set("Content-Type", md.Type)
+		w.Header().Set("ETag", strconv.Quote(sha))
+		w.WriteHeader(200)
+	case "PUT":
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || q.Has("fileName") && (len(q["fileName"]) != 1 || !validFileName(q.Get("fileName"))) {
 			invalidParam(w, r, "fileName")
 			return
 		}
-		fileName = values[0]
-	}
-	if !s.verify(w, r) {
-		return
-	}
-
-	if r.ContentLength > s.cfg.MaxBlobSize {
-		s.writeBodyTooLarge(w, r)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxBlobSize)
-
-	result, err := s.svc.Upload(r.Context(), sha, fileName, r.Body, s.mediaSource(r))
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+		if r.ContentLength > s.cfg.MaxBlobSize {
 			s.writeBodyTooLarge(w, r)
 			return
 		}
-		s.writeServiceError(w, r, err)
-		return
+		r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxBlobSize)
+		created, err := s.svc.Upload(ctx, ns, sha, q.Get("fileName"), r.Body)
+		if err != nil {
+			s.writeServiceError(w, r, err)
+			return
+		}
+		if created {
+			w.WriteHeader(201)
+		} else {
+			w.WriteHeader(204)
+		}
+	case "GET":
+		var location string
+		var err error
+		if spec != nil {
+			location, err = s.svc.Thumbnail(ctx, ns, sha, *spec)
+		} else {
+			location, err = s.svc.Download(ctx, ns, sha)
+		}
+		if err != nil {
+			s.writeServiceError(w, r, err)
+			return
+		}
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusTemporaryRedirect)
 	}
-
-	body := metadataResponse{Sha256: sha, SizeInBytes: result.SizeInBytes, ContentType: result.ContentType}
-	if result.Created {
-		w.Header().Set("Location", requestScheme(r)+"://"+requestHost(r)+"/"+sha)
-		writeJSON(w, http.StatusCreated, body)
-		return
-	}
-	writeJSON(w, http.StatusOK, body)
-}
-
-// ---- request helpers --------------------------------------------------------
-
-// mediaSource returns a function that signs a fresh absolute URL letting the
-// media service fetch a blob's raw bytes. The URL follows the same external
-// scheme and host rules as other externally visible URLs.
-func (s *Server) mediaSource(r *http.Request) media.SourceFunc {
-	scheme := requestScheme(r)
-	host := requestHost(r)
-	return func(sha string) media.Source {
-		path := "/" + sha + "/raw"
-		expires := time.Now().Add(mediaSourceLifetime).Unix()
-		query := url.Values{}
-		query.Set("sign", sign.Sign(s.cfg.SignatureKey, http.MethodGet, path, expires))
-		query.Set("expires", strconv.FormatInt(expires, 10))
-		return media.Source(scheme + "://" + host + path + "?" + query.Encode())
-	}
-}
-
-// verify checks the request's URL signature after path parameters have passed validation.
-func (s *Server) verify(w http.ResponseWriter, r *http.Request) bool {
-	q := r.URL.Query()
-	rawExpires, present := q["expires"]
-	if !present {
-		writeInvalidSignature(w, r)
-		return false
-	}
-	expires, err := strconv.ParseInt(rawExpires[0], 10, 64)
-	if err != nil {
-		invalidParam(w, r, "expires")
-		return false
-	}
-	if !s.signer.Verify(r.Method, r.URL.Path, q.Get("sign"), expires) {
-		writeInvalidSignature(w, r)
-		return false
-	}
-	return true
 }
 
 func isSha256(v string) bool {
@@ -562,23 +316,6 @@ func isSha256(v string) bool {
 		}
 	}
 	return true
-}
-
-// validProperty enforces 1..255 UTF-16 code units and rejects control or
-// invisible formatting characters ("single line text").
-func validProperty(v string) bool {
-	units := 0
-	for _, r := range v {
-		if r > 0xFFFF {
-			units += 2
-		} else {
-			units++
-		}
-	}
-	if units < 1 || units > 255 {
-		return false
-	}
-	return isCommonSingleLineText(v)
 }
 
 func validFileName(v string) bool {
@@ -613,75 +350,6 @@ func isCommonSingleLineText(v string) bool {
 	return true
 }
 
-// ifNoneMatch implements weak comparison against a comma separated entity-tag list.
-func ifNoneMatch(r *http.Request, etag string) bool {
-	for _, header := range r.Header.Values("If-None-Match") {
-		for _, candidate := range splitETagList(header) {
-			candidate = strings.TrimSpace(candidate)
-			if candidate == "*" {
-				return true
-			}
-			candidate = strings.TrimPrefix(candidate, "W/")
-			if candidate == etag {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func splitETagList(header string) []string {
-	var out []string
-	start := 0
-	inQuotes := false
-	for i := 0; i < len(header); i++ {
-		switch header[i] {
-		case '"':
-			inQuotes = !inQuotes
-		case ',':
-			if !inQuotes {
-				out = append(out, header[start:i])
-				start = i + 1
-			}
-		}
-	}
-	out = append(out, header[start:])
-	return out
-}
-
-func quote(v string) string { return "\"" + v + "\"" }
-
-func requestScheme(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-Proto"); v != "" {
-		return strings.TrimSpace(strings.Split(v, ",")[0])
-	}
-	if r.TLS != nil {
-		return "https"
-	}
-	return "http"
-}
-
-func requestHost(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-Host"); v != "" {
-		return strings.TrimSpace(strings.Split(v, ",")[0])
-	}
-	return r.Host
-}
-
-// ---- response helpers -------------------------------------------------------
-
-type metadataResponse struct {
-	Sha256      string `json:"sha256"`
-	SizeInBytes int64  `json:"sizeInBytes"`
-	ContentType string `json:"contentType"`
-}
-
-type computedResponse struct {
-	Sha256   string `json:"sha256"`
-	Property string `json:"property"`
-	Value    string `json:"value"`
-}
-
 type problem struct {
 	Type   string `json:"type,omitempty"`
 	Title  string `json:"title,omitempty"`
@@ -691,12 +359,6 @@ type problem struct {
 
 	messageKey  string
 	messageArgs []any
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
 }
 
 func writeProblem(w http.ResponseWriter, r *http.Request, p problem) {
@@ -722,14 +384,6 @@ func invalidParam(w http.ResponseWriter, r *http.Request, name string) {
 	})
 }
 
-func writeInvalidSignature(w http.ResponseWriter, r *http.Request) {
-	writeProblem(w, r, problem{
-		Type:       "/errors/invalid-signature",
-		Status:     http.StatusForbidden,
-		messageKey: "error.request.invalid_signature",
-	})
-}
-
 func (s *Server) writeBodyTooLarge(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "close")
 	writeProblem(w, r, problem{
@@ -739,42 +393,19 @@ func (s *Server) writeBodyTooLarge(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// writeServiceError maps blob.Error into RFC 9457 problem details.
 func (s *Server) writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
-	var be *blob.Error
-	if errors.As(err, &be) {
-		writeProblem(w, r, problem{
-			Type:        "/errors/" + kebabCase(be.Code),
-			Status:      be.Status,
-			messageKey:  be.MessageKey,
-			messageArgs: be.MessageArgs,
-			Errors:      be.Payload,
-		})
-		if be.Status >= 500 {
-			s.logger.Warn("request failed", "status", be.Status, "code", be.Code, "message_key", be.MessageKey, "path", r.URL.Path)
-		}
-		return
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		s.writeBodyTooLarge(w, r)
+	case errors.Is(err, repo.ErrMissing), errors.Is(err, media.ErrNotFound):
+		writeProblem(w, r, problem{Status: 404, messageKey: "error.blob.not_found"})
+	case errors.Is(err, blob.ErrMismatch):
+		writeProblem(w, r, problem{Status: 422, messageKey: "error.blob.bad_file"})
+	case errors.Is(err, media.ErrUnprocessable):
+		writeProblem(w, r, problem{Status: 422, messageKey: "error.blob.thumbnail_unavailable"})
+	default:
+		s.logger.Warn("request failed", "path", r.URL.Path, "error", err)
+		writeProblem(w, r, problem{Status: 503, messageKey: "error.service.not_ready"})
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		writeProblem(w, r, problem{Type: "/errors/timeout-error", Status: http.StatusServiceUnavailable, messageKey: "error.timeout"})
-		return
-	}
-	s.logger.Error("request failed", "error", err, "path", r.URL.Path)
-	writeProblem(w, r, problem{Type: "/errors/internal", Status: http.StatusInternalServerError, messageKey: "error.internal"})
-}
-
-func kebabCase(s string) string {
-	var b strings.Builder
-	runes := []rune(s)
-	for i, r := range runes {
-		if unicode.IsUpper(r) {
-			if i > 0 && (unicode.IsLower(runes[i-1]) || (i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
-				b.WriteByte('-')
-			}
-			b.WriteRune(unicode.ToLower(r))
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }

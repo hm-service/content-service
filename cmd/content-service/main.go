@@ -9,25 +9,21 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
+	"hiromuraki.dev/content-service/internal/auth"
 	"hiromuraki.dev/content-service/internal/blob"
-	"hiromuraki.dev/content-service/internal/cache"
 	"hiromuraki.dev/content-service/internal/config"
-	"hiromuraki.dev/content-service/internal/datadir"
 	"hiromuraki.dev/content-service/internal/httpapi"
 	"hiromuraki.dev/content-service/internal/logging"
 	"hiromuraki.dev/content-service/internal/media"
 	"hiromuraki.dev/content-service/internal/repo"
-	"hiromuraki.dev/content-service/internal/sign"
 )
 
 const (
 	exitFailure         = 1
 	exitShutdownTimeout = 254
-	exitCleanupFailed   = 255
 	shutdownTimeout     = 5 * time.Second
 )
 
@@ -50,44 +46,31 @@ func run(args []string) int {
 		return exitFailure
 	}
 
-	if err := datadir.Prepare(cfg.DataDir); err != nil {
-		logger.Error("prepare data directory failed", "error", err)
-		return exitFailure
-	}
-
-	store, err := cache.Open(filepath.Join(cfg.DataDir, "cache.db"))
+	tokens, err := auth.Load(cfg.DataDir)
 	if err != nil {
-		logger.Error("open cache failed", "error", err)
+		logger.Error("auth configuration load failed", "error", err)
 		return exitFailure
 	}
-	closeStore := func() bool {
-		if err := store.Close(); err != nil {
-			logger.Error("close cache failed", "error", err)
-			return false
-		}
-		return true
-	}
 
-	repository := repo.New(cfg.DataDir, store)
+	repository := repo.New(cfg.S3)
 	mediaClient, err := media.NewClient(cfg.MediaServiceURL)
 	if err != nil {
 		logger.Error("configure media client failed", "error", err)
-		_ = closeStore()
 		return exitFailure
 	}
-	service := blob.NewService(repository, store, mediaClient)
-	handler := httpapi.New(cfg, service, sign.New(cfg.SignatureKey), logger)
+	service := blob.NewService(repository, mediaClient)
+	handler := httpapi.New(cfg, service, tokens, logger)
 
 	server := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           handler,
+		ReadTimeout:       10 * time.Minute,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
 	listener, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
 		logger.Error("listen failed", "addr", cfg.Addr, "error", err)
-		_ = closeStore()
 		return exitFailure
 	}
 
@@ -102,9 +85,7 @@ func run(args []string) int {
 	select {
 	case err := <-errCh:
 		logger.Error("server failed", "error", err)
-		if !closeStore() {
-			return exitCleanupFailed
-		}
+
 		return exitFailure
 	case sig := <-signalCh:
 		signal.Stop(signalCh)
@@ -117,14 +98,10 @@ func run(args []string) int {
 		if shutdownErr != nil {
 			logger.Error("server shutdown failed", "error", shutdownErr)
 			_ = server.Close()
-			if !closeStore() {
-				return exitCleanupFailed
-			}
+
 			return exitShutdownTimeout
 		}
-		if !closeStore() {
-			return exitCleanupFailed
-		}
+
 		logger.Info("server shutdown", "signal", name, "stop_at", time.Now())
 		return 0
 	}
@@ -135,8 +112,8 @@ func loadConfig(args []string) (config.Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	if err := os.Unsetenv("URL_SIGNATURE_KEY"); err != nil {
-		return config.Config{}, fmt.Errorf("unset URL_SIGNATURE_KEY: %w", err)
+	if err := os.Unsetenv("S3_SECRET_KEY"); err != nil {
+		return config.Config{}, fmt.Errorf("unset S3_SECRET_KEY: %w", err)
 	}
 	return cfg, nil
 }

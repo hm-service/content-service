@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -19,12 +20,28 @@ const (
 	defaultTrustedProxies = "127.0.0.1/32,::1/128"
 )
 
+type S3 struct {
+	Endpoint, InternalEndpoint, Region string
+	Bucket                             string
+	AccessKey, SecretKey               string
+}
+
+var bucketName = regexp.MustCompile("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
+
+func origin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("S3 endpoint must be an http(s) origin without credentials, path, query or fragment")
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Host), nil
+}
+
 // Config is the service configuration. It is loaded once at startup and is read-only afterwards.
 type Config struct {
 	Addr            string
 	DataDir         string
 	AllowedOrigins  []string
-	SignatureKey    []byte
+	S3              S3
 	MaxBlobSize     int64
 	MediaServiceURL string
 	TrustedProxies  []netip.Prefix
@@ -36,15 +53,20 @@ func Load(args ...string) (Config, error) {
 	fs := flag.NewFlagSet("content-service", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 
-	urlSignatureKey := fs.String("url-signature-key", os.Getenv("URL_SIGNATURE_KEY"), "URL signature key, used verbatim as ASCII bytes (env URL_SIGNATURE_KEY)")
-	dataDir := fs.String("data-dir", envOr("DATA_DIR", defaultDataDir), "data directory for blobs, temp files, and the cache database (env DATA_DIR)")
+	var cfg Config
+	s3 := &cfg.S3
+	fs.StringVar(&s3.Endpoint, "s3-endpoint", os.Getenv("S3_ENDPOINT"), "public download origin (env S3_ENDPOINT)")
+	fs.StringVar(&s3.InternalEndpoint, "s3-internal-endpoint", os.Getenv("S3_INTERNAL_ENDPOINT"), "storage and MS source origin, defaults to S3_ENDPOINT (env S3_INTERNAL_ENDPOINT)")
+	fs.StringVar(&s3.Region, "s3-region", envOr("S3_REGION", "us-east-1"), "signing region (env S3_REGION)")
+	fs.StringVar(&s3.Bucket, "s3-bucket", envOr("S3_BUCKET", "content-blob"), "content bucket (env S3_BUCKET)")
+	fs.StringVar(&s3.AccessKey, "s3-access-key", "", "S3 access key (env S3_ACCESS_KEY)")
+	fs.StringVar(&s3.SecretKey, "s3-secret-key", "", "S3 secret key (env S3_SECRET_KEY)")
+	dataDir := fs.String("data-dir", envOr("DATA_DIR", defaultDataDir), "directory containing config.json (env DATA_DIR)")
 	allowedOrigins := fs.String("allowed-origins", os.Getenv("ALLOWED_ORIGINS"), "comma-separated browser CORS origins; empty means same-origin (env ALLOWED_ORIGINS)")
 	maxBlobSize := fs.String("max-blob-size", envOr("MAX_BLOB_SIZE", strconv.FormatInt(defaultMaxBlobSize, 10)), "maximum request body size in bytes (env MAX_BLOB_SIZE)")
 	mediaServiceURL := fs.String("media-service-url", envOr("MEDIA_SERVICE_URL", defaultMediaURL), "absolute http(s) base URL of the media service (env MEDIA_SERVICE_URL)")
-	addr := fs.String("addr", strings.TrimSpace(os.Getenv("ADDR")), "listen address in host:port form (env ADDR)")
-	aspnetcoreURLs := fs.String("aspnetcore-urls", os.Getenv("ASPNETCORE_URLS"), "semicolon-separated listen URLs used when addr is empty (env ASPNETCORE_URLS)")
-	host := fs.String("host", os.Getenv("HOST"), "listen host used when addr is empty (env HOST)")
-	port := fs.String("port", envOr("PORT", "8080"), "listen port used when addr is empty (env PORT)")
+	host := fs.String("host", os.Getenv("HOST"), "listen host (env HOST)")
+	port := fs.String("port", envOr("PORT", "8080"), "listen port (env PORT)")
 	trustedProxies := fs.String("trusted-proxies", envOr("TRUSTED_PROXIES", defaultTrustedProxies), "comma-separated trusted proxy IPs or CIDRs (env TRUSTED_PROXIES)")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -53,11 +75,27 @@ func Load(args ...string) (Config, error) {
 		return Config{}, fmt.Errorf("unexpected positional arguments: %q", fs.Args())
 	}
 
-	var cfg Config
-	if *urlSignatureKey == "" {
-		return cfg, fmt.Errorf("URL_SIGNATURE_KEY / --url-signature-key must be set")
+	if s3.AccessKey == "" {
+		s3.AccessKey = os.Getenv("S3_ACCESS_KEY")
 	}
-	cfg.SignatureKey = asciiBytes(*urlSignatureKey)
+	if s3.SecretKey == "" {
+		s3.SecretKey = os.Getenv("S3_SECRET_KEY")
+	}
+	if s3.AccessKey == "" || s3.SecretKey == "" || s3.Region == "" {
+		return Config{}, fmt.Errorf("S3_ACCESS_KEY, S3_SECRET_KEY and S3_REGION are required")
+	}
+	if !bucketName.MatchString(s3.Bucket) {
+		return Config{}, fmt.Errorf("invalid S3 bucket name (3-63 lowercase letters, digits or hyphens)")
+	}
+	var err error
+	if s3.Endpoint, err = origin(s3.Endpoint); err != nil {
+		return Config{}, fmt.Errorf("S3_ENDPOINT: %w", err)
+	}
+	if s3.InternalEndpoint == "" {
+		s3.InternalEndpoint = s3.Endpoint
+	} else if s3.InternalEndpoint, err = origin(s3.InternalEndpoint); err != nil {
+		return Config{}, fmt.Errorf("S3_INTERNAL_ENDPOINT: %w", err)
+	}
 
 	cfg.DataDir = *dataDir
 	if cfg.DataDir == "" {
@@ -84,7 +122,7 @@ func Load(args ...string) (Config, error) {
 		return cfg, err
 	}
 
-	listenAddress, err := listenAddr(*addr, *aspnetcoreURLs, *host, *port)
+	listenAddress, err := validateHostPort(strings.TrimSpace(*host), strings.TrimSpace(*port))
 	if err != nil {
 		return cfg, err
 	}
@@ -97,23 +135,6 @@ func Load(args ...string) (Config, error) {
 	cfg.TrustedProxies = proxies
 
 	return cfg, nil
-}
-
-// listenAddr resolves the TCP address from addr, the ASP.NET Core compatible
-// ASPNETCORE_URLS value, or host/port.
-func listenAddr(addr, aspnetcoreURLs, host, port string) (string, error) {
-	if addr := strings.TrimSpace(addr); addr != "" {
-		return addr, nil
-	}
-	if urls := strings.TrimSpace(aspnetcoreURLs); urls != "" {
-		for _, entry := range strings.Split(urls, ";") {
-			u, err := url.Parse(strings.TrimSpace(entry))
-			if err == nil && u.Host != "" {
-				return u.Host, nil
-			}
-		}
-	}
-	return validateHostPort(strings.TrimSpace(host), strings.TrimSpace(port))
 }
 
 func validateHostPort(host, port string) (string, error) {
@@ -168,19 +189,4 @@ func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
 		proxies = append(proxies, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 	return proxies, nil
-}
-
-// asciiBytes mirrors .NET Encoding.ASCII.GetBytes: characters outside ASCII are
-// replaced with '?'. The environment variable text is the key itself; it is
-// never base64-decoded.
-func asciiBytes(s string) []byte {
-	out := make([]byte, 0, len(s))
-	for _, r := range s {
-		if r <= 0x7F {
-			out = append(out, byte(r))
-		} else {
-			out = append(out, '?')
-		}
-	}
-	return out
 }
