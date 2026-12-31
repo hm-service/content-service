@@ -16,6 +16,7 @@ Environment=HOST=0.0.0.0
 Environment=PORT=8080
 Environment=DATA_DIR=/data
 Environment=S3_ENDPOINT=https://s3.example.com
+Environment=S3_INTERNAL_ENDPOINT=http://s3.internal
 Environment=S3_BUCKET=replace-me
 Environment=S3_REGION=us-east-1
 Environment=S3_ACCESS_KEY=replace-me
