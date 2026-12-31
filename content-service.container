@@ -5,29 +5,23 @@ After=network-online.target
 [Container]
 Image=ghcr.io/hm-service/%N:latest
 ContainerName=%N
-Network=podman
+Network=content-net
 PublishPort=18020:8080
 LogDriver=journald
 NoNewPrivileges=true
 ReadOnly=true
 DropCapability=ALL
 Memory=256M
-# 本机 podman 网络未启用容器 DNS；S3 内部访问与 MS 回源走宿主发布端口
 Environment=HOST=0.0.0.0
 Environment=PORT=8080
 Environment=DATA_DIR=/data
 Environment=S3_ENDPOINT=https://s3.example.com
-Environment=S3_INTERNAL_ENDPOINT=http://host.containers.internal:8333
-Environment=S3_BUCKET=content-service
+Environment=S3_BUCKET=replace-me
 Environment=S3_REGION=us-east-1
-Environment=S3_ACCESS_KEY=replace-with-content-service-access-key
-Environment=S3_SECRET_KEY=replace-with-content-service-secret-key
-Environment=MEDIA_SERVICE_URL=http://host.containers.internal:18200
-# 浏览器跨域来源（逗号分隔）；留空表示不额外放行
-Environment=ALLOWED_ORIGINS=
-# /data/config.json 为启动前写入该卷的令牌配置
+Environment=S3_ACCESS_KEY=replace-me
+Environment=S3_SECRET_KEY=replace-me
+Environment=MEDIA_SERVICE_URL=http://media-service:8080
 Volume=%N-data:/data
-# 上传经系统临时目录暂存；使用磁盘卷而不是内存型 tmpfs
 Volume=%N-tmp:/tmp
 
 [Service]
